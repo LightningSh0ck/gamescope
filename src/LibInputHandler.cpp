@@ -278,7 +278,7 @@ namespace gamescope
                     }
                     
                     wlserver_lock();
-                wlserver_key( uKey, eState == LIBINPUT_KEY_STATE_PRESSED, ++    s_uSequence );
+                    wlserver_raw_key( uKey, eState == LIBINPUT_KEY_STATE_PRESSED, ++s_uSequence );
                     wlserver_unlock();
                 }
                 break;

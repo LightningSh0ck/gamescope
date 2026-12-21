@@ -892,7 +892,7 @@ namespace gamescope
 						break;
 
 					wlserver_lock();
-					wlserver_key( key, event.type == SDL_KEYDOWN, fake_timestamp );
+					wlserver_raw_key( key, event.type == SDL_KEYDOWN, fake_timestamp );
 					wlserver_unlock();
 				}
 				break;

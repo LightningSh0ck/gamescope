@@ -3411,6 +3411,19 @@ void wlserver_key( uint32_t key, bool press, uint32_t time )
 	bump_input_counter();
 }
 
+void wlserver_raw_key( uint32_t key, bool press, uint32_t time )
+{
+	assert( wlserver_is_lock_held() );
+
+	// Raw keys carry no modifier masks. Let wlroots derive them from the seat keymap.
+	struct wlr_keyboard_key_event event = {};
+	event.time_msec = time;
+	event.keycode = key;
+	event.update_state = true;
+	event.state = press ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED;
+	wlr_keyboard_notify_key( &wlserver.keyboard_group->keyboard, &event );
+}
+
 void wlserver_keyboard_modifiers( uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group )
 {
 	assert( wlserver_is_lock_held() );
