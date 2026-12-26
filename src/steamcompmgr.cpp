@@ -2678,7 +2678,13 @@ static WindowTransform_t compute_window_transform( const gamescope::Rc<commit_t>
 		// Typically XWayland would do a blit here to avoid that, but when we
 		// are using the bypass layer, we don't get that, so we need to handle
 		// this case explicitly.
-		if (w == scaleW) {
+		if ( w == scaleW && lastCommit->viewportWidth > 0 )
+		{
+			// A solid background can be a single pixel even for a full desktop.
+			sourceWidth = baseWidth = lastCommit->viewportWidth;
+			sourceHeight = baseHeight = lastCommit->viewportHeight;
+		}
+		else if (w == scaleW) {
 			sourceWidth = tex->width();
 			sourceHeight = tex->height();
 
@@ -2808,6 +2814,11 @@ static void paint_surface_layer( struct wlr_surface *surface, int x, int y,
 	layer->scale.y = scaleY;
 	layer->offset.x = parentLayer->offset.x - x / scaleX;
 	layer->offset.y = parentLayer->offset.y - y / scaleY;
+	if ( surface->current.viewport.has_dst )
+	{
+		layer->scale.x *= float( pTex->width() ) / surface->current.width;
+		layer->scale.y *= float( pTex->height() ) / surface->current.height;
+	}
 
 	layer->opacity = parentLayer->opacity;
 	layer->zpos = zPos;
@@ -2990,6 +3001,13 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 			}
 			wlserver_unlock();
 		}
+	}
+
+	// Children inherit the surface transform. Only the parent samples its own buffer.
+	if ( layer && lastCommit->viewportWidth > 0 )
+	{
+		layer->scale.x *= float( layer->tex->width() ) / lastCommit->viewportWidth;
+		layer->scale.y *= float( layer->tex->height() ) / lastCommit->viewportHeight;
 	}
 
 	if ( layer && ( flags & PaintWindowFlag::BasePlane ) )
@@ -3862,7 +3880,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 			 pFocus->focusWindow != nullptr )
 			pFocusCommit = get_window_last_done_commit_peek( pFocus->focusWindow );
 
-		const bool bRenderSizeScreenshot = pFocusCommit && pFocusCommit->vulkanTex;
+		const bool bRenderSizeScreenshot = pFocusCommit && pFocusCommit->vulkanTex && !pFocusCommit->viewportWidth;
 
 		const uint32_t uScreenshotWidth = bRenderSizeScreenshot ? pFocusCommit->vulkanTex->width() : g_nOutputWidth;
 		const uint32_t uScreenshotHeight = bRenderSizeScreenshot ? pFocusCommit->vulkanTex->height() : g_nOutputHeight;
@@ -9425,7 +9443,9 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 	bool already_exists = false;
 	for ( const auto& existing_commit : w->commit_queue )
 	{
-		if (existing_commit->buf == buf)
+		if ( existing_commit->buf == buf &&
+		     existing_commit->viewportWidth == reslistentry.viewportWidth &&
+		     existing_commit->viewportHeight == reslistentry.viewportHeight )
 			already_exists = true;
 	}
 
@@ -9461,6 +9481,8 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 	}
 
 	newCommit->bOverrideContent = reslistentry.surf == w->override_surface();
+	newCommit->viewportWidth = reslistentry.viewportWidth;
+	newCommit->viewportHeight = reslistentry.viewportHeight;
 	newCommit->pAcquirePoint = reslistentry.pAcquirePoint;
 	if ( newCommit->bOverrideContent )
 		w->overrideBlitPendingDamage.clear();
@@ -11043,7 +11065,6 @@ steamcompmgr_main(int argc, char **argv)
 
 	int o;
 	int opt_index = -1;
-	bool bForceWindowsFullscreen = false;
 	while ((o = getopt_long(argc, argv, gamescope_optstring, gamescope_options, &opt_index)) != -1)
 	{
 		const char *opt_name;
@@ -11085,8 +11106,6 @@ steamcompmgr_main(int argc, char **argv)
 					sscanf(optarg, "%d,%d", &g_customCursorHotspotX, &g_customCursorHotspotY);
 				} else if (strcmp(opt_name, "fade-out-duration") == 0) {
 					g_FadeOutDuration = atoi(optarg);
-				} else if (strcmp(opt_name, "force-windows-fullscreen") == 0) {
-					bForceWindowsFullscreen = true;
 				} else if (strcmp(opt_name, "hdr-enabled") == 0 || strcmp(opt_name, "hdr-enable") == 0) {
 					cv_hdr_enabled = true;
 				} else if (strcmp(opt_name, "hdr-debug-force-support") == 0) {
@@ -11193,7 +11212,7 @@ steamcompmgr_main(int argc, char **argv)
 			xwayland_ctx_t *pXWaylandCtx = pServer->ctx.get();
 			g_SteamCompMgrWaiter.AddWaitable( pXWaylandCtx );
 
-			pServer->ctx->force_windows_fullscreen = bForceWindowsFullscreen;
+			pServer->ctx->force_windows_fullscreen = g_bForceWindowsFullscreen;
 		}
 	}
 

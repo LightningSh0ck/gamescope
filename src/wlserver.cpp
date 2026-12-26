@@ -48,6 +48,8 @@
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_single_pixel_buffer_v1.h>
+#include <wlr/types/wlr_viewporter.h>
 #include <wlr/util/region.h>
 #include "wlr_end.hpp"
 
@@ -186,6 +188,11 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf )
 		std::move( pAcquirePoint ),
 		std::move( pReleasePoint ),
 	};
+	if ( surf->current.viewport.has_dst )
+	{
+		newEntry.viewportWidth = surf->current.width;
+		newEntry.viewportHeight = surf->current.height;
+	}
 	newEntry.damageExtents = *pixman_region32_extents( &surf->buffer_damage );
 	if ( wl_surf->x11_surface && wl_surf->x11_surface->override_surface && wl_surf->x11_surface->override_surface != surf )
 	{
@@ -2322,7 +2329,7 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
 static void xdg_toplevel_apply_state( struct wlr_xdg_toplevel *toplevel )
 {
 	const bool bMaximized = toplevel->requested.maximized;
-	const bool bFullscreen = toplevel->requested.fullscreen;
+	const bool bFullscreen = g_bForceWindowsFullscreen || toplevel->requested.fullscreen;
 	const bool bFill = ( bMaximized || bFullscreen ) && g_nNestedWidth > 0 && g_nNestedHeight > 0;
 	const int nWidth = bFill ? g_nNestedWidth : 0;
 	const int nHeight = bFill ? g_nNestedHeight : 0;
@@ -2384,6 +2391,8 @@ void xdg_toplevel_new(struct wl_listener *listener, void *data)
 	surface_info->toplevel_destroy.notify = xdg_toplevel_destroy;
 	wl_signal_add(&toplevel->events.destroy, &surface_info->toplevel_destroy);
 	surface_info->bToplevelListeners = true;
+	if ( g_bForceWindowsFullscreen )
+		xdg_toplevel_apply_state( toplevel );
 }
 
 
@@ -2944,6 +2953,18 @@ bool wlserver_init( void ) {
 	{
 		wl_log.errorf( "Unable to create subcompositor interface" );
 		return false;
+	}
+
+	// Nested compositors can use a viewport-sized solid background behind output planes.
+	const char *nestedWayland = getenv( "GAMESCOPE_NESTED_WAYLAND" );
+	if ( g_bExposeWayland && nestedWayland && strcmp( nestedWayland, "1" ) == 0 )
+	{
+		if ( !wlr_single_pixel_buffer_manager_v1_create( wlserver.display ) ||
+		     !wlr_viewporter_create( wlserver.display ) )
+		{
+			wl_log.errorf( "Failed to create nested desktop protocols" );
+			return false;
+		}
 	}
 
 	create_ime_manager( &wlserver );

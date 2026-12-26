@@ -143,6 +143,7 @@ extern int g_upscaleFilterSharpness;
 extern bool g_bBorderlessOutputWindow;
 
 extern bool g_bExposeWayland;
+extern bool g_bForceWindowsFullscreen;
 
 extern bool g_bRt;
 

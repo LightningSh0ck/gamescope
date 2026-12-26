@@ -445,7 +445,6 @@ namespace gamescope
 			std::unique_ptr<CLibInputHandler> pLibInput = std::make_unique<CLibInputHandler>();
 			if ( pLibInput->Init() ) {
 				m_pLibInput = std::move( pLibInput );
-				m_LibInputWaiter.AddWaitable( m_pLibInput.get() );
 			} else {
 				fprintf(stderr, "CSDLBackend::Init failed: Unable to register LIBINPUT devices");
 				return false;
@@ -459,6 +458,10 @@ namespace gamescope
 
 	bool CSDLBackend::PostInit()
 	{
+		// Input callbacks need the Wayland seat and relative pointer manager.
+		if ( m_pLibInput )
+			m_LibInputWaiter.AddWaitable( m_pLibInput.get() );
+
 		return true;
 	}
 

@@ -2057,7 +2057,6 @@ namespace gamescope
 			std::unique_ptr<CLibInputHandler> pLibInput = std::make_unique<CLibInputHandler>();
 			if ( pLibInput->Init() ) {
 				m_pLibInput = std::move( pLibInput );
-				m_LibInputWaiter.AddWaitable( m_pLibInput.get() );
 			} else {
             xdg_log.errorf( "CWaylandBackend::Init failed: Unable to register LIBINPUT devices" );
 				return false;
@@ -2226,6 +2225,10 @@ namespace gamescope
 
         m_pDefaultCursorInfo = GetX11HostCursor();
         m_pDefaultCursorSurface = CursorInfoToSurface( m_pDefaultCursorInfo );
+
+        // Input callbacks need the Wayland seat and relative pointer manager.
+        if ( m_pLibInput )
+            m_LibInputWaiter.AddWaitable( m_pLibInput.get() );
 
         xdg_log.infof( "Post-Initted Wayland backend" );
 

@@ -41,6 +41,8 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable,
 	bool ShouldPreemptivelyUpscale( GamescopeUpscaleFilter eFilter, GamescopeUpscaleScaler eScaler );
 
 	struct wlr_buffer *buf = nullptr;
+	int viewportWidth = 0;
+	int viewportHeight = 0;
 	gamescope::Rc<CVulkanTexture> vulkanTex;
 	std::optional<UpscaledTexture_t> upscaledTexture;
 
