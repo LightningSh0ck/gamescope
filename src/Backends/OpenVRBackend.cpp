@@ -61,6 +61,16 @@ void close_virtual_connector_key(gamescope::VirtualConnectorKey_t eKey);
 
 static LogScope openvr_log("openvr");
 
+#if HAVE_OPENVR_MOUSE_EVENT_NAMES
+static constexpr vr::EVREventType k_EVREvent_MouseEnter = vr::VREvent_MouseEnter;
+static constexpr vr::EVREventType k_EVREvent_MouseLeave = vr::VREvent_MouseLeave;
+static constexpr vr::EVREventType k_EVREvent_OverlayMouseFocusChanged = vr::VREvent_OverlayMouseFocusChanged;
+#else
+static constexpr vr::EVREventType k_EVREvent_MouseEnter = vr::VREvent_FocusEnter;
+static constexpr vr::EVREventType k_EVREvent_MouseLeave = vr::VREvent_FocusLeave;
+static constexpr vr::EVREventType k_EVREvent_OverlayMouseFocusChanged = vr::VREvent_OverlayFocusChanged;
+#endif
+
 static bool GetVulkanInstanceExtensionsRequired( std::vector< std::string > &outInstanceExtensionList );
 static bool GetVulkanDeviceExtensionsRequired( VkPhysicalDevice pPhysicalDevice, std::vector< std::string > &outDeviceExtensionList );
 
@@ -358,12 +368,19 @@ namespace gamescope
         }
 
         bool IsTouchForbidden() const { return m_bForbidTouchMode; }
+        bool HasNestedPopup() const { return m_bHasNestedPopup; }
 
         virtual void SetProperty( ConnectorProperty eProperty, std::any value )
         {
             if ( eProperty == ConnectorProperty::IsFileBrowser )
             {
                 m_bForbidTouchMode = std::any_cast<bool>( value );
+            }
+            else if ( eProperty == ConnectorProperty::HasNestedPopup )
+            {
+                bool bHasNestedPopup = std::any_cast<bool>( value );
+                if ( m_bHasNestedPopup.exchange( bHasNestedPopup ) != bHasNestedPopup )
+                    openvr_log.debugf( "Connector %p nested popup: %s", this, bHasNestedPopup ? "open" : "closed" );
             }
         }
 
@@ -448,14 +465,19 @@ namespace gamescope
         std::atomic<bool> m_bSceneAppVisible = { false };
 
         std::shared_ptr<INestedHints::CursorInfo> m_pCursorInfo;
+        bool m_bCursorImageKnown = false;
         COpenVRPlane m_CursorPlane;
+        bool m_bCursorOverlayAttached = false;
+        bool m_bHideLaserIntersection = false;
 
         // Composite targets, a shared rotation would recycle an image another connector still shows. Steamcompmgr thread only.
         std::vector<gamescope::OwningRc<CVulkanTexture>> m_pCompositeImages;
         uint32_t m_uNextCompositeImage = 0;
         bool m_bWarnedCompositeExhaustion = false;
 
-        bool m_bForbidTouchMode = false;
+        // Set on the steamcompmgr thread, read on the VR input thread.
+        std::atomic<bool> m_bForbidTouchMode = { false };
+        std::atomic<bool> m_bHasNestedPopup = { false };
     };
 
 	class COpenVRBackend final : public CBaseBackend
@@ -904,6 +926,12 @@ namespace gamescope
 
                 if ( VirtualConnectorKeyIsNonSteamWindow( pMouseConnector->GetVirtualConnectorKey() ) )
                 {
+                    // A touch on a submenu can be reported on the submenu's X window instead of the menu's grab window. Chromium only
+                    // converts the press into the grab window's coordinates, not the release, so it handles the release at the wrong spot
+                    // and the item never activates. We still use touch for single popups, so lists in them can be scrolled.
+                    if ( pMouseConnector->HasNestedPopup() )
+                        return TouchClickModes::Left;
+
                     return TouchClickModes::Passthrough;
                 }
 
@@ -1179,7 +1207,10 @@ namespace gamescope
 
             wlserver_lock();
             if ( uButton == BTN_LEFT )
+            {
                 wlserver_touchup( 0, ++m_uFakeTimestamp );
+                wlserver_touchframe();
+            }
             else
                 wlserver_mousebutton( uButton, false, ++m_uFakeTimestamp );
             wlserver_unlock();
@@ -1362,7 +1393,7 @@ namespace gamescope
                     }
                     break;
                 }
-                case vr::VREvent_FocusEnter:
+                case k_EVREvent_MouseEnter:
                     {
                         if (pConnector)
                         {
@@ -1373,7 +1404,7 @@ namespace gamescope
                     }
                     break;
 
-                case vr::VREvent_FocusLeave:
+                case k_EVREvent_MouseLeave:
                     {
                         if ( g_FocusedVROverlayMouse == hOverlay )
                         {
@@ -1385,7 +1416,7 @@ namespace gamescope
                     }
                     break;
 
-                case vr::VREvent_OverlayFocusChanged:
+                case k_EVREvent_OverlayMouseFocusChanged:
                     {
                         SetMouseFocus( vrEvent.data.overlay.overlayHandle );
                     }
@@ -1478,6 +1509,7 @@ namespace gamescope
                                         wlserver_touchdown(flX, flY, 0, ++m_uFakeTimestamp);
                                     else
                                         wlserver_touchup(0, ++m_uFakeTimestamp);
+                                    wlserver_touchframe();
                                 }
                                 else if (vrEvent.data.mouse.button == vr::VRMouseButton_Right)
                                 {
@@ -1536,6 +1568,7 @@ namespace gamescope
 
                 wlserver_lock();
                 wlserver_touchmotion(flTouchMoveX, flTouchMoveY, 0, ++m_uFakeTimestamp, bAlwaysMoveCursor);
+                wlserver_touchframe();
                 wlserver_unlock();
             }
         }
@@ -1715,7 +1748,22 @@ namespace gamescope
 
         const bool bIsConnectorCurrentMouseFocus = m_pBackend->GetCurrentMouseConnector() == this;
         const bool bUsingPhysicalMouse = !m_bUsingVRMouse;
-        if ( pCursorLayer && pCursorInfo && bIsConnectorCurrentMouseFocus && !IsRelativeMouse() )
+        // The idle hide drops the layer but keeps the cursor info, so we stay attached across it.
+        const bool bOwnCursor = pCursorInfo && bIsConnectorCurrentMouseFocus && !IsRelativeMouse();
+
+        // Missing cursor info can mean it has not been routed to this connector yet.
+        bool bHideLaserIntersection = bIsConnectorCurrentMouseFocus && m_bCursorImageKnown && !pCursorLayer && !pCursorInfo;
+        if ( IsRelativeMouse() && cv_vr_trackpad_relative_mouse_mode )
+            bHideLaserIntersection = cv_vr_trackpad_hide_laser;
+
+        if ( bHideLaserIntersection != m_bHideLaserIntersection )
+        {
+            for ( COpenVRPlane &plane : m_Planes )
+                vr::VROverlay()->SetOverlayFlag( plane.GetOverlay(), vr::VROverlayFlags_HideLaserIntersection, bHideLaserIntersection );
+            m_bHideLaserIntersection = bHideLaserIntersection;
+        }
+
+        if ( pCursorLayer && bOwnCursor )
         {
             vr::VROverlay()->SetOverlayWidthInMeters( m_CursorPlane.GetOverlay(), cv_vr_cursor_size_in_meters );
 
@@ -1724,10 +1772,11 @@ namespace gamescope
             vHotspot.v[ 1 ] = static_cast< float >( pCursorInfo->uYHotspot ) / pCursorInfo->uHeight;
             vr::VROverlay()->SetOverlayTransformCursor( m_CursorPlane.GetOverlay(), &vHotspot );
 
+            // The layer is placed by its top-left corner, add the hotspot back to get the pointer.
             vr::HmdVector2_t vMousePos =
             {
-                static_cast<float>( -pCursorLayer->offset.x ),
-                static_cast<float>( static_cast<float>( g_nOutputHeight ) + pCursorLayer->offset.y ),
+                static_cast<float>( -pCursorLayer->offset.x + pCursorInfo->uXHotspot / pCursorLayer->scale.x ),
+                static_cast<float>( static_cast<float>( g_nOutputHeight ) + pCursorLayer->offset.y - pCursorInfo->uYHotspot / pCursorLayer->scale.y ),
             };
 
             FrameInfo_t::Layer_t textureLayer = *pCursorLayer;
@@ -1738,6 +1787,7 @@ namespace gamescope
 
             m_CursorPlane.Present( &textureLayer );
             vr::VROverlay()->SetOverlayCursor( GetPrimaryPlane()->GetOverlay(), m_CursorPlane.GetOverlay() );
+            m_bCursorOverlayAttached = true;
 
             if ( bUsingPhysicalMouse )
             {
@@ -1750,10 +1800,23 @@ namespace gamescope
                 m_bCurrentlyOverridingPosition = false;
             }
         }
-        else if ( m_bCurrentlyOverridingPosition )
+        else
         {
-            vr::VROverlay()->ClearOverlayCursorPositionOverride( GetPrimaryPlane()->GetOverlay() );
-            m_bCurrentlyOverridingPosition = false;
+            if ( m_bCursorOverlayAttached && !bOwnCursor )
+            {
+                // Stay attached if the clear is refused, so a later frame tries again.
+                vr::EVROverlayError err = vr::VROverlay()->SetOverlayCursor( GetPrimaryPlane()->GetOverlay(), vr::k_ulOverlayHandleInvalid );
+                if ( err != vr::VROverlayError_None )
+                    openvr_log.debugf( "Failed to detach cursor overlay: %s", vr::VROverlay()->GetOverlayErrorNameFromEnum( err ) );
+                else
+                    m_bCursorOverlayAttached = false;
+            }
+
+            if ( m_bCurrentlyOverridingPosition )
+            {
+                vr::VROverlay()->ClearOverlayCursorPositionOverride( GetPrimaryPlane()->GetOverlay() );
+                m_bCurrentlyOverridingPosition = false;
+            }
         }
     }
 
@@ -1938,17 +2001,11 @@ namespace gamescope
     void COpenVRConnector::SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info )
     {
         m_pCursorInfo = info;
+        m_bCursorImageKnown = true;
     }
     void COpenVRConnector::SetRelativeMouseMode( bool bRelative )
     {
-        if ( bRelative != m_bRelativeMouse )
-        {
-            for ( COpenVRPlane &plane : m_Planes )
-            {
-                vr::VROverlay()->SetOverlayFlag( plane.GetOverlay(), vr::VROverlayFlags_HideLaserIntersection, cv_vr_trackpad_hide_laser && bRelative );
-            }
-            m_bRelativeMouse = bRelative;
-        }
+        m_bRelativeMouse = bRelative;
     }
     void COpenVRConnector::SetVisible( bool bVisible )
     {
@@ -2298,7 +2355,6 @@ namespace gamescope
             vr::VROverlay()->SetOverlayFlag( m_hOverlay, vr::VROverlayFlags_WantsModalBehavior,	      m_pBackend->IsModal() );
             vr::VROverlay()->SetOverlayFlag( m_hOverlay, vr::VROverlayFlags_SendVRSmoothScrollEvents, true );
             vr::VROverlay()->SetOverlayFlag( m_hOverlay, vr::VROverlayFlags_VisibleInDashboard,       false );
-            vr::VROverlay()->SetOverlayFlag( m_hOverlay, vr::VROverlayFlags_HideLaserIntersection,    cv_vr_trackpad_hide_laser && m_pConnector->IsRelativeMouse() );
 
             vr::VROverlay()->SetOverlayWidthInMeters( m_hOverlay,  m_pBackend->GetPhysicalWidth() );
             vr::VROverlay()->SetOverlayCurvature	( m_hOverlay,  m_pBackend->GetPhysicalCurvature() );
